@@ -25,12 +25,10 @@ import org.bukkit.plugin.java.JavaPlugin;
 import org.bukkit.util.Vector;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
-import java.util.logging.Level;
 
 public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     private static final int MAX_BUNDLE_DEPTH = 16;
@@ -38,12 +36,12 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     private Config config;
     private PendingDropStore store;
     private Set<Material> blacklist;
-    private boolean loggedBurstRadiusClamp;
+    private boolean removeNonCurseEnchantments;
 
     @Override
     public void onEnable() {
         config = new Config(this);
-        store = new PendingDropStore(getDataFolder(), getLogger(), config.saveImmediately());
+        store = new PendingDropStore(getDataFolder(), getLogger(), config.saveOnShutdown());
         reloadSettings();
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("EndVoidRescue enabled");
@@ -56,13 +54,13 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
 
     private void reloadSettings() {
         blacklist = config.blacklist();
-        loggedBurstRadiusClamp = false;
+        removeNonCurseEnchantments=config.removeNonCurseEnchantments();
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
     public void onPlayerDeath(PlayerDeathEvent event) {
         Player player = event.getEntity();
-        if (!isTriggerDeath(player)) {
+        if (!shouldRescue(player)) {
             return;
         }
         event.setKeepInventory(true);
@@ -87,18 +85,12 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
             return;
         }
         Location respawnLocation = event.getRespawnLocation();
-        try {
-            burst(player, respawnLocation, pending);
-        } catch (Exception e) {
-            getLogger().log(Level.SEVERE,
-                    "Burst pending drops failed for " + player.getName() + " at " + respawnLocation, e);
-            return;
-        }
+        burst(player, respawnLocation, pending);
         store.remove(playerId);
     }
 
-    private boolean isTriggerDeath(Player player) {
-        if (player.getWorld().getEnvironment() != config.triggerEnvironment()) {
+    private boolean shouldRescue(Player player) {
+        if (player.getWorld().getEnvironment() != config.triggerDimension()) {
             return false;
         }
         EntityDamageEvent lastDamageCause = player.getLastDamageCause();
@@ -177,28 +169,20 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     }
 
     private ItemStack stripNonCurseEnchantments(ItemStack item) {
-        if (!config.removeNonCurseEnchantments()) {
+        if (!removeNonCurseEnchantments) {
             return item;
         }
         ItemMeta meta = item.getItemMeta();
-        if (meta == null) {
-            return item;
-        }
-        boolean hasMending = meta.getEnchants().containsKey(Enchantment.MENDING);
-        if (meta instanceof EnchantmentStorageMeta storedMeta
-                && storedMeta.getStoredEnchants().containsKey(Enchantment.MENDING)) {
-            hasMending = true;
-        }
-        if (!hasMending) {
-            return item;
-        }
-        if (meta instanceof EnchantmentStorageMeta storedMeta) {
-            for (Enchantment enchantment : new HashSet<>(storedMeta.getStoredEnchants().keySet())) {
-                if (!isCurse(enchantment)) {
-                    storedMeta.removeStoredEnchant(enchantment);
+        if (meta instanceof EnchantmentStorageMeta stored) {
+            if (!stored.hasStoredEnchant(Enchantment.MENDING)) {
+                return item;
+            }
+            for (Enchantment e : stored.getStoredEnchants().keySet()) {
+                if (!isCurse(e)) {
+                    stored.removeStoredEnchant(e);
                 }
             }
-            if (item.getType() == Material.ENCHANTED_BOOK && storedMeta.getStoredEnchants().isEmpty()) {
+            if (!stored.hasStoredEnchants() && item.getType()==Material.ENCHANTED_BOOK) {
                 ItemStack book = ItemStack.of(Material.BOOK, item.getAmount());
                 book.copyDataFrom(item, type -> type != DataComponentTypes.STORED_ENCHANTMENTS
                         && type != DataComponentTypes.REPAIR_COST
@@ -207,20 +191,22 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
                 return book;
             }
         } else {
-            for (Enchantment enchantment : new HashSet<>(meta.getEnchants().keySet())) {
-                if (!isCurse(enchantment)) {
-                    meta.removeEnchant(enchantment);
+            if (!meta.hasEnchant(Enchantment.MENDING)) {
+                return item;
+            }
+            for (Enchantment e : meta.getEnchants().keySet()) {
+                if (!isCurse(e)) {
+                    meta.removeEnchant(e);
                 }
             }
         }
         item.setItemMeta(meta);
-        item.setData(DataComponentTypes.REPAIR_COST, 0);
+        item.resetData(DataComponentTypes.REPAIR_COST);
         return item;
     }
 
     private boolean isCurse(Enchantment enchantment) {
-        String name = enchantment.getKey().getKey();
-        return name.equals("binding_curse") || name.equals("vanishing_curse");
+        return enchantment.equals(Enchantment.VANISHING_CURSE)||enchantment.equals(Enchantment.BINDING_CURSE);
     }
 
     private List<ItemStack> mergeIfConfigured(List<ItemStack> items) {
@@ -254,22 +240,11 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     }
 
     private void burst(Player player, Location location, List<ItemStack> items) {
-        World world = location.isWorldLoaded() ? location.getWorld() : null;
-        if (world == null) {
-            throw new IllegalStateException("Cannot release " + items.size() + " pending item stack(s) for "
-                    + player.getName() + ": respawn location " + location + " has no loaded world");
-        }
+        World world = location.getWorld();
         if (!world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
             world.getChunkAt(location);
         }
-        double configuredRadius = Math.max(0.0, config.burstRadius());
-        double radius = Math.min(configuredRadius, 0.5);
-        if (configuredRadius > 0.5 && !loggedBurstRadiusClamp) {
-            loggedBurstRadiusClamp = true;
-            getLogger().warning("burst.radius=" + configuredRadius
-                    + " exceeds the in-block limit 0.5 and was clamped to 0.5 "
-                    + "so items stay inside the respawn block and do not clip into adjacent walls");
-        }
+        double radius = config.burstRadius();
         int pickupDelay = Math.max(0, config.pickupDelayTicks());
         double centerX = location.getBlockX() + 0.5;
         double centerZ = location.getBlockZ() + 0.5;

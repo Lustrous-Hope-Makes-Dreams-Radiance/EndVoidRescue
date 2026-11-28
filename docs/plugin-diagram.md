@@ -37,7 +37,7 @@ flowchart TD
     end
 ```
 
-`pending-drops.save-mode` 为 `immediate` 时，`store.put/remove` 在变更后立即写入 `pending-drops.yml`；为 `shutdown` 时仅由插件关闭时的 `onDisable -> store.save` 写入。启动时读取文件，缺少的配置键会补入默认值。
+`save-mode` 为 `immediate` 时，`store.put/remove` 在变更后立即写入 `pending-drops.yml`；为 `shutdown` 时仅由插件关闭时的 `onDisable -> store.save` 写入。启动时读取文件，缺少的配置键会补入默认值。
 
 ## 潜影盒处理原理图
 
