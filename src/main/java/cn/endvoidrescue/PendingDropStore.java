@@ -16,13 +16,13 @@ final class PendingDropStore {
     private final File file;
     private final YamlConfiguration data;
     private final Logger logger;
-    private final boolean saveOnShutdown;
+    private final boolean immediateSave;
 
-    PendingDropStore(File dataFolder, Logger logger, boolean saveOnShutdown) {
+    PendingDropStore(File dataFolder, Logger logger, boolean immediateSave) {
         this.file = new File(dataFolder, "pending-drops.yml");
         this.data = YamlConfiguration.loadConfiguration(file);
         this.logger = logger;
-        this.saveOnShutdown = saveOnShutdown;
+        this.immediateSave = immediateSave;
     }
 
     synchronized void put(UUID playerId, List<ItemStack> items) {
@@ -39,7 +39,7 @@ final class PendingDropStore {
             // 空列表不留下空记录，否则会被序列化成 "players.<uuid>: {}"。
             pruneEmptyPlayersSection();
         }
-        if (!saveOnShutdown) {
+        if (immediateSave) {
             save();
         }
     }
@@ -64,14 +64,14 @@ final class PendingDropStore {
         String path = "players." + playerId;
         if (!data.contains(path)) {
             // 没有记录可清理（例如死亡时背包为空），只更新内存中的空壳。
-            if (!saveOnShutdown && pruneEmptyPlayersSection()) {
+            if (immediateSave && pruneEmptyPlayersSection()) {
                 save();
             }
             return;
         }
         data.set(path, null);
         pruneEmptyPlayersSection();
-        if (!saveOnShutdown) {
+        if (immediateSave) {
             save();
         }
     }

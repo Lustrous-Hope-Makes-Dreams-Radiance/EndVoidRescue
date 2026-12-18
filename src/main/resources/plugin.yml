@@ -4,3 +4,11 @@ main: cn.endvoidrescue.EndVoidRescuePlugin
 api-version: '${apiVersion}'
 author: dayDReam
 description: Protects ordinary items from void deaths in The End.
+commands:
+  endvoidrescue:
+    description: Reload EndVoidRescue configuration
+    usage: /endvoidrescue reload
+    permission: endvoidrescue.reload
+permissions:
+  endvoidrescue.reload:
+    default: op

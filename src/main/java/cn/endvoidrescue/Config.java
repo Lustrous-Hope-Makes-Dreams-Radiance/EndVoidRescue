@@ -13,30 +13,101 @@ import java.util.List;
 import java.util.Set;
 
 final class Config {
+    /** 一次 reload 解析出的完整快照。 */
+    record Settings(
+            Set<Material> blacklist,
+            Environment triggerDimension,
+            DamageCause triggerCause,
+            boolean removeNonCurseEnchantments,
+            boolean mergeSimilarItems,
+            boolean immediateSave,
+            double burstRadius,
+            int pickupDelayTicks) {}
+
     private final JavaPlugin plugin;
-    private final FileConfiguration config;
-    private final String defaultTriggerDimension;
-    private final String defaultTriggerCause;
+
+    /**
+     * 唯一的配置状态，包级可见，整体替换保证原子性。
+     * 同包的调用方直接读此字段的 record accessor；不要在业务代码里改这个字段。
+     */
+    volatile Settings settings;
 
     Config(JavaPlugin plugin) {
         this.plugin = plugin;
         plugin.saveDefaultConfig();
-        this.config = plugin.getConfig();
-        Configuration defaults=config.getDefaults();
-        this.defaultTriggerDimension = defaults.getString("trigger-dimension");
-        this.defaultTriggerCause = defaults.getString("trigger-cause");
-        if(fillMissingKeys(defaults)|sanitizeValues(defaults)){
-            plugin.saveConfig();
-        }
+        reload();
     }
 
-    private boolean fillMissingKeys(Configuration defaults) {
+    /** 配置生命周期的唯一入口：读盘 → 修正 → 写盘 → 解析，四步都指向同一个 cfg 对象。 */
+    void reload() {
+        plugin.reloadConfig();
+        FileConfiguration cfg = plugin.getConfig(); // 局部变量，生命周期仅限本次 reload
+        Configuration defaults = cfg.getDefaults();
+        boolean added = fillMissingKeys(cfg, defaults);
+        boolean sanitized = sanitizeValues(cfg, defaults);
+        if (added || sanitized) {
+            plugin.saveConfig(); // 此刻 plugin 内部对象仍是 cfg
+        }
+        settings = parse(cfg, defaults);
+    }
+
+    private Settings parse(FileConfiguration cfg, Configuration defaults) {
+        // 先解析好默认枚举，catch 分支直接复用，不再二次 valueOf。
+        Environment defaultEnvironment = Environment.valueOf(defaults.getString("trigger-dimension"));
+        DamageCause defaultCause = DamageCause.valueOf(defaults.getString("trigger-cause"));
+        Environment environment;
+        try {
+            environment = Environment.valueOf(valueOr(cfg, defaults, "trigger-dimension"));
+        } catch (IllegalArgumentException exception) {
+            plugin.getLogger().warning("Unknown trigger-dimension '" + cfg.getString("trigger-dimension")
+                    + "'; using default '" + defaultEnvironment + "'.");
+            environment = defaultEnvironment;
+        }
+        DamageCause damageCause;
+        try {
+            damageCause = DamageCause.valueOf(valueOr(cfg, defaults, "trigger-cause"));
+        } catch (IllegalArgumentException exception) {
+            plugin.getLogger().warning("Unknown trigger-cause '" + cfg.getString("trigger-cause")
+                    + "'; using default '" + defaultCause + "'.");
+            damageCause = defaultCause;
+        }
+        String saveMode = cfg.getString("save-mode");
+        boolean immediate = !"shutdown".equalsIgnoreCase(saveMode);
+        if (immediate && !"immediate".equalsIgnoreCase(saveMode)) {
+            plugin.getLogger().warning("Unknown save mode, falling back to save immediately.");
+        }
+        Set<Material> blacklist = EnumSet.noneOf(Material.class);
+        for (String name : cfg.getStringList("blacklist")) {
+            Material material = Material.matchMaterial(name);
+            if (material != null) {
+                blacklist.add(material);
+            } else {
+                plugin.getLogger().warning("Unknown blacklist material: " + name);
+            }
+        }
+        return new Settings(
+                Set.copyOf(blacklist),
+                environment,
+                damageCause,
+                cfg.getBoolean("remove-non-curse-enchant"),
+                cfg.getBoolean("burst.merge-similar"),
+                immediate,
+                cfg.getDouble("burst.radius"),
+                cfg.getInt("burst.pickup-delay-ticks"));
+    }
+
+    private static String valueOr(Configuration cfg, Configuration defaults, String path) {
+        String value = cfg.getString(path);
+        return value != null ? value : defaults.getString(path);
+    }
+
+    private boolean fillMissingKeys(FileConfiguration cfg, Configuration defaults) {
         List<String> addedKeys = new ArrayList<>();
         for (String path : defaults.getKeys(true)) {
-            if (defaults.isConfigurationSection(path) || config.contains(path, true)) {
+            if (defaults.isConfigurationSection(path) || cfg.contains(path, true)) {
                 continue;
             }
-            config.set(path, defaults.get(path));
+            cfg.set(path, defaults.get(path));
             addedKeys.add(path);
         }
         if (!addedKeys.isEmpty()) {
@@ -46,74 +117,14 @@ final class Config {
         return false;
     }
 
-    private boolean sanitizeValues(Configuration defaults){
-        double r=config.getDouble("burst.radius");
-        boolean dirty=false;
-        if(!(.0<=r&&r<=.5)){
-            double defaultRadius=defaults.getDouble("burst.radius");
-            config.set("burst.radius",defaultRadius);
-            plugin.getLogger().warning("Invalid burst radius, falling back to default: "+defaultRadius);
-            dirty=true;
+    private boolean sanitizeValues(FileConfiguration cfg, Configuration defaults) {
+        double r = cfg.getDouble("burst.radius");
+        if (.0 <= r && r <= .5) {
+            return false; // 顺带拦住 NaN / ±Inf
         }
-        return dirty?true:false;
-    }
-
-    boolean saveOnShutdown() {
-        String saveMode = config.getString("save-mode");
-        if("shutdown".equalsIgnoreCase(saveMode)){
-            return true;
-        }
-        if(!"immediate".equalsIgnoreCase(saveMode)){
-            plugin.getLogger().warning("Unknown save mode, falling back to save immediately.");
-        }
-        return false;
-    }
-
-    Set<Material> blacklist() {
-        Set<Material> blacklist = EnumSet.noneOf(Material.class);
-        for (String name : config.getStringList("blacklist")) {
-            Material material = Material.matchMaterial(name);
-            if (material != null) {
-                blacklist.add(material);
-            } else {
-                plugin.getLogger().warning("Unknown blacklist material: " + name);
-            }
-        }
-        return blacklist;
-    }
-
-    Environment triggerDimension() {
-        try {
-            String value = config.getString("trigger-dimension");
-            return Environment.valueOf(value);
-        } catch (IllegalArgumentException exception) {
-            return Environment.valueOf(defaultTriggerDimension);
-        }
-    }
-
-    DamageCause triggerCause() {
-        String value = config.getString("trigger-cause");
-        try {
-            return DamageCause.valueOf(value);
-        } catch (IllegalArgumentException exception) {
-            plugin.getLogger().warning("Unknown trigger-cause '" + value + "'; using default '" + defaultTriggerCause + "'.");
-            return DamageCause.valueOf(defaultTriggerCause);
-        }
-    }
-
-    boolean removeNonCurseEnchantments() {
-        return config.getBoolean("remove-non-curse-enchant");
-    }
-
-    boolean mergeSimilarItems() {
-        return config.getBoolean("burst.merge-similar");
-    }
-
-    double burstRadius() {
-        return config.getDouble("burst.radius");
-    }
-
-    int pickupDelayTicks() {
-        return config.getInt("burst.pickup-delay-ticks");
+        double defaultRadius = defaults.getDouble("burst.radius");
+        cfg.set("burst.radius", defaultRadius);
+        plugin.getLogger().warning("Invalid burst radius, falling back to default: " + defaultRadius);
+        return true;
     }
 }
