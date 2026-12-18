@@ -6,6 +6,8 @@ import org.bukkit.Material;
 import org.bukkit.Tag;
 import org.bukkit.World;
 import org.bukkit.block.ShulkerBox;
+import org.bukkit.command.Command;
+import org.bukkit.command.CommandSender;
 import org.bukkit.enchantments.Enchantment;
 import org.bukkit.entity.Item;
 import org.bukkit.entity.Player;
@@ -27,7 +29,6 @@ import org.bukkit.util.Vector;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
-import java.util.Set;
 import java.util.UUID;
 
 public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
@@ -35,26 +36,51 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     private final Random random = new Random();
     private Config config;
     private PendingDropStore store;
-    private Set<Material> blacklist;
-    private boolean removeNonCurseEnchantments;
 
     @Override
     public void onEnable() {
-        config = new Config(this);
-        store = new PendingDropStore(getDataFolder(), getLogger(), config.saveOnShutdown());
-        reloadSettings();
+        config = new Config(this);          // 构造内已 reload 一次
+        applySettings();                    // 不再缓存第二层配置字段
         getServer().getPluginManager().registerEvents(this, this);
         getLogger().info("EndVoidRescue enabled");
     }
 
     @Override
     public void onDisable() {
-        store.save();
+        if (store != null) {
+            store.save();
+        }
     }
 
-    private void reloadSettings() {
-        blacklist = config.blacklist();
-        removeNonCurseEnchantments=config.removeNonCurseEnchantments();
+    @Override
+    public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
+        if (!command.getName().equalsIgnoreCase("endvoidrescue")) {
+            return false;
+        }
+        if (args.length == 1 && args[0].equalsIgnoreCase("reload")) {
+            if (!sender.hasPermission("endvoidrescue.reload")) {
+                sender.sendMessage("You do not have permission to reload EndVoidRescue.");
+                return true;
+            }
+            reloadAll();
+            sender.sendMessage("EndVoidRescue configuration reloaded.");
+            return true;
+        }
+        return false;
+    }
+
+    /** 配置刷新的唯一入口：重建快照，并同步重建依赖配置的 store。 */
+    void reloadAll() {
+        config.reload();
+        applySettings();
+    }
+
+    private void applySettings() {
+        // 必须先落盘：重建 store 会从磁盘重新加载，否则内存中的待返还记录会丢。
+        if (store != null) {
+            store.save();
+        }
+        store = new PendingDropStore(getDataFolder(), getLogger(), config.settings.immediateSave());
     }
 
     @EventHandler(priority = EventPriority.HIGHEST, ignoreCancelled = true)
@@ -90,11 +116,11 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     }
 
     private boolean shouldRescue(Player player) {
-        if (player.getWorld().getEnvironment() != config.triggerDimension()) {
+        if (player.getWorld().getEnvironment() != config.settings.triggerDimension()) {
             return false;
         }
         EntityDamageEvent lastDamageCause = player.getLastDamageCause();
-        return lastDamageCause != null && lastDamageCause.getCause() == config.triggerCause();
+        return lastDamageCause != null && lastDamageCause.getCause() == config.settings.triggerCause();
     }
 
     private void processInventory(Inventory inventory, List<ItemStack> pending) {
@@ -133,11 +159,7 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
             if (content == null || content.getType().isAir() || isBlacklisted(content.getType())) {
                 continue;
             }
-            if (content.getItemMeta() instanceof BundleMeta childMeta) {
-                content = processBundle(content, childMeta, depth + 1);
-            } else {
-                content = stripNonCurseEnchantments(content);
-            }
+            content=content.getItemMeta()instanceof BundleMeta childMeta?processBundle(content, childMeta, depth + 1):stripNonCurseEnchantments(content);
             processedItems.add(content);
         }
         meta.setItems(processedItems);
@@ -155,21 +177,17 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
                 continue;
             }
             ItemStack leaf = content.clone();
-            if (leaf.getItemMeta() instanceof BundleMeta bundleMeta) {
-                leaf = processBundle(leaf, bundleMeta, 0);
-            } else {
-                leaf = stripNonCurseEnchantments(leaf);
-            }
+            leaf=leaf.getItemMeta()instanceof BundleMeta bundleMeta?processBundle(leaf, bundleMeta, 0):stripNonCurseEnchantments(leaf);
             pending.add(leaf);
         }
     }
 
     private boolean isBlacklisted(Material material) {
-        return blacklist.contains(material);
+        return config.settings.blacklist().contains(material);
     }
 
     private ItemStack stripNonCurseEnchantments(ItemStack item) {
-        if (!removeNonCurseEnchantments) {
+        if (!config.settings.removeNonCurseEnchantments()) {
             return item;
         }
         ItemMeta meta = item.getItemMeta();
@@ -182,7 +200,7 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
                     stored.removeStoredEnchant(e);
                 }
             }
-            if (!stored.hasStoredEnchants() && item.getType()==Material.ENCHANTED_BOOK) {
+            if (!stored.hasStoredEnchants() && item.getType() == Material.ENCHANTED_BOOK) {
                 ItemStack book = ItemStack.of(Material.BOOK, item.getAmount());
                 book.copyDataFrom(item, type -> type != DataComponentTypes.STORED_ENCHANTMENTS
                         && type != DataComponentTypes.REPAIR_COST
@@ -206,11 +224,11 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
     }
 
     private boolean isCurse(Enchantment enchantment) {
-        return enchantment.equals(Enchantment.VANISHING_CURSE)||enchantment.equals(Enchantment.BINDING_CURSE);
+        return enchantment.equals(Enchantment.VANISHING_CURSE) || enchantment.equals(Enchantment.BINDING_CURSE);
     }
 
     private List<ItemStack> mergeIfConfigured(List<ItemStack> items) {
-        if (!config.mergeSimilarItems()) {
+        if (!config.settings.mergeSimilarItems()) {
             return items;
         }
         List<ItemStack> merged = new ArrayList<>();
@@ -244,8 +262,8 @@ public class EndVoidRescuePlugin extends JavaPlugin implements Listener {
         if (!world.isChunkLoaded(location.getBlockX() >> 4, location.getBlockZ() >> 4)) {
             world.getChunkAt(location);
         }
-        double radius = config.burstRadius();
-        int pickupDelay = Math.max(0, config.pickupDelayTicks());
+        double radius = config.settings.burstRadius();
+        int pickupDelay = Math.max(0, config.settings.pickupDelayTicks());
         double centerX = location.getBlockX() + 0.5;
         double centerZ = location.getBlockZ() + 0.5;
         double dropY = location.getY() + 1.0;
